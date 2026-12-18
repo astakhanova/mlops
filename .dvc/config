@@ -1,4 +1,6 @@
 [core]
-    remote = myremote
+    remote = seminar-local
 ['remote "myremote"']
     url = C:\Users\ailabintsev\tmp\dvcstore
+['remote "seminar-local"']
+    url = ../../dvc-seminar-storage
