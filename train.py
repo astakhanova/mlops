@@ -1,173 +1,204 @@
-"""
-train_linear.py — обучение линейной регрессии на фичах из all_features.csv
-с автоматическим трекингом экспериментов в MLflow.
-"""
+"""Обучение регрессии, трекинг экспериментов и регистрация моделей MLflow."""
 
+import hashlib
 import os
+import subprocess
 import tempfile
+from pathlib import Path
 
-import mlflow
-import mlflow.sklearn
 import numpy as np
 import pandas as pd
+from sklearn.compose import TransformedTargetRegressor
 from sklearn.linear_model import LinearRegression, Ridge
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_absolute_percentage_error,
+    mean_squared_error,
+    r2_score,
+)
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from service.predict import FEATURES, encode_features
 
-# ----------------------------- Конфигурация -----------------------------
 DATA_PATH = "features/all_features.csv"
 TARGET_COL = "price"
+RAW_COLS = ["area", "rooms", "floor", "total_floors"]
+FEATURE_COLS = list(FEATURES)
+EXPERIMENT_NAME = "domclick_price_regression"
+REGISTERED_MODEL_NAME = "LinReg"
 
-# Признаки, которые реально есть в CSV (id / source_file — не признаки)
-FEATURE_COLS = ["rooms", "area", "floor", "total_floors"]
-
-# Гиперпараметры (для Ridge; для чистого LinearRegression игнорируются)
 PARAMS = {
-    "model": "ridge",          # "linear" | "ridge"
-    "alpha": 100,              # только для ridge
+    "model": os.getenv("ML_MODEL", "ridge"),
+    "alpha": float(os.getenv("ML_ALPHA", "100")),
     "test_size": 0.2,
     "random_state": 42,
-    "log_target": True,        # обучать на log(price) — цена скошена вправо
+    "log_target": True,
 }
 
-EXPERIMENT_NAME = "domclick_price_regression"
 
+def load_data(path):
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"Не найден {path}. Запусти python preprocess.py")
 
-# ----------------------------- Загрузка данных -----------------------------
-def load_data(path: str) -> pd.DataFrame:
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"Не найден файл с фичами: {path}. Сначала запусти парсер.")
+    raw = pd.read_csv(path)
+    print(f"Загружено строк: {len(raw)}")
+    if "id" in raw.columns:
+        raw = raw.drop_duplicates(subset=["id"], keep="first")
 
-    df = pd.read_csv(path)
-    print(f"Загружено строк: {len(df)}")
-    print(f"Колонки: {list(df.columns)}")
+    # Проверяем физическую корректность записей.
+    df = raw[RAW_COLS + [TARGET_COL]].apply(pd.to_numeric, errors="coerce")
+    df = df.replace([np.inf, -np.inf], np.nan).dropna()
+    df = df[
+        (df["area"] > 0)
+        & (df[TARGET_COL] > 0)
+        & (df["rooms"] >= 0)
+        & (df["floor"] >= 1)
+        & (df["floor"] <= df["total_floors"])
+    ]
+    for col in ("rooms", "floor", "total_floors"):
+        df = df[df[col] % 1 == 0]
 
-    # Оставляем только нужные колонки и чистим пропуски/выбросы
-    df = df[FEATURE_COLS + [TARGET_COL]].copy()
-    before = len(df)
-    df = df.dropna()
-    df = df[(df[TARGET_COL] > 0) & (df["area"] > 0) & (df["rooms"] >= 0)]
-    # Отсекаем явные выбросы по цене (1%–99% квантили)
-    q_low, q_high = df[TARGET_COL].quantile([0.01, 0.99])
-    df = df[(df[TARGET_COL] >= q_low) & (df[TARGET_COL] <= q_high)]
-    print(f"После чистки: {len(df)} (удалено {before - len(df)})")
+    # Та же функция кодирования, которую использует Flask.
+    rows = [encode_features(*values) for values in df[RAW_COLS].itertuples(
+        index=False, name=None
+    )]
+    features = pd.DataFrame(rows, columns=FEATURE_COLS, dtype="float64")
+    features[TARGET_COL] = df[TARGET_COL].astype("float64").to_numpy()
 
-    if len(df) < 50:
+    # Не отбрасываем крайние цены по квантилям всего набора:
+    # это изменило бы и состав отложенной выборки.
+    print(f"После проверки: {len(features)} строк")
+    if len(features) < 50:
         raise ValueError("Слишком мало данных для обучения (<50 строк).")
+    return features
 
-    return df
 
-
-# ----------------------------- Модель -----------------------------
-def build_model(params: dict) -> Pipeline:
-    if params["model"] == "ridge":
-        reg = Ridge(alpha=params["alpha"], random_state=params["random_state"])
-    else:
+def build_model(params):
+    model_name = params["model"]
+    if model_name == "ridge":
+        if not np.isfinite(params["alpha"]) or params["alpha"] < 0:
+            raise ValueError("alpha должна быть конечной и неотрицательной")
+        reg = Ridge(alpha=params["alpha"])
+    elif model_name == "linear":
         reg = LinearRegression()
+    else:
+        raise ValueError(f"Неизвестный алгоритм: {model_name}")
 
-    return Pipeline([
+    pipe = Pipeline([
         ("scaler", StandardScaler()),
         ("regressor", reg),
     ])
+    if params["log_target"]:
+        # predict() сразу возвращает исходную шкалу цены, а не log1p(price).
+        return TransformedTargetRegressor(
+            regressor=pipe, func=np.log1p, inverse_func=np.expm1
+        )
+    return pipe
 
 
-# ----------------------------- Метрики -----------------------------
-def evaluate(y_true, y_pred) -> dict:
+def evaluate(y_true, y_pred):
     return {
         "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
         "mae": float(mean_absolute_error(y_true, y_pred)),
+        "mape": float(mean_absolute_percentage_error(y_true, y_pred) * 100),
         "r2": float(r2_score(y_true, y_pred)),
     }
 
 
-# ----------------------------- Обучение -----------------------------
 def train():
+    import mlflow
+    import mlflow.sklearn
+    from mlflow.models import infer_signature
+
+    mlflow.set_tracking_uri(os.getenv(
+        "MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"
+    ))
     mlflow.set_experiment(EXPERIMENT_NAME)
 
     df = load_data(DATA_PATH)
     X = df[FEATURE_COLS]
     y = df[TARGET_COL]
 
-    y_train_raw = y
-    if PARAMS["log_target"]:
-        y = np.log1p(y)
-
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y,
-        test_size=PARAMS["test_size"],
+        X, y, test_size=PARAMS["test_size"],
         random_state=PARAMS["random_state"],
     )
 
     model = build_model(PARAMS)
+    run_name = (
+        f"ridge_alpha={PARAMS['alpha']:g}"
+        if PARAMS["model"] == "ridge" else "linear"
+    )
 
-    with mlflow.start_run(run_name=f"{PARAMS['model']}_alpha={PARAMS['alpha']}"):
-        # Логируем параметры
+    with mlflow.start_run(run_name=run_name) as run:
         mlflow.log_params({
-            "model": PARAMS["model"],
-            "alpha": PARAMS["alpha"],
-            "test_size": PARAMS["test_size"],
-            "random_state": PARAMS["random_state"],
-            "log_target": PARAMS["log_target"],
+            **PARAMS,
+            "alpha": PARAMS["alpha"] if PARAMS["model"] == "ridge" else "n/a",
             "n_samples": len(df),
             "n_train": len(X_train),
             "n_test": len(X_test),
             "features": ",".join(FEATURE_COLS),
         })
 
-        # Обучение
-        model.fit(X_train, y_train)
+        # Связь между экспериментом и версией исходных данных DVC.
+        mlflow.log_artifact("data.dvc", artifact_path="data_version")
+        mlflow.set_tag("features_sha256", hashlib.sha256(
+            Path(DATA_PATH).read_bytes()
+        ).hexdigest())
+        try:
+            git_commit = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], text=True
+            ).strip()
+            git_dirty = bool(subprocess.check_output(
+                ["git", "status", "--porcelain"], text=True
+            ).strip())
+            mlflow.set_tags({
+                "git_commit": git_commit,
+                "git_worktree_dirty": str(git_dirty).lower(),
+            })
+        except (OSError, subprocess.CalledProcessError):
+            pass
 
-        # Предсказания (возвращаем в исходный масштаб цены)
+        model.fit(X_train, y_train)
         y_pred_train = model.predict(X_train)
         y_pred_test = model.predict(X_test)
-        if PARAMS["log_target"]:
-            y_pred_train = np.expm1(y_pred_train)
-            y_pred_test = np.expm1(y_pred_test)
-            y_train_eval = np.expm1(y_train)
-            y_test_eval = np.expm1(y_test)
-        else:
-            y_train_eval, y_test_eval = y_train, y_test
-
-        train_metrics = evaluate(y_train_eval, y_pred_train)
-        test_metrics = evaluate(y_test_eval, y_pred_test)
-
+        train_metrics = evaluate(y_train, y_pred_train)
+        test_metrics = evaluate(y_test, y_pred_test)
         mlflow.log_metrics({f"train_{k}": v for k, v in train_metrics.items()})
         mlflow.log_metrics({f"test_{k}": v for k, v in test_metrics.items()})
+        print("Метрики train:", train_metrics)
+        print("Метрики test:", test_metrics)
 
-        print("\nМетрики на train:", train_metrics)
-        print("Метрики на test: ", test_metrics)
-
-        # Важность признаков (для линейной модели — коэффициенты)
-        reg = model.named_steps["regressor"]
-        if hasattr(reg, "coef_"):
-            coefs = dict(zip(FEATURE_COLS, map(float, reg.coef_)))
-            mlflow.log_dict(coefs, "coefficients.json")
-            print("Коэффициенты (на стандартизованных признаках):", coefs)
-
-        # Логируем модель (со схемой входных данных)
-        mlflow.sklearn.log_model(
-            sk_model=model,
-            artifact_path="model",
-            input_example=X_test.head(3),
+        fitted_pipe = model.regressor_ if PARAMS["log_target"] else model
+        reg = fitted_pipe.named_steps["regressor"]
+        mlflow.log_dict(
+            dict(zip(FEATURE_COLS, map(float, reg.coef_))),
+            "coefficients.json",
         )
 
-        # Сохраняем предсказания как артефакт
         with tempfile.TemporaryDirectory() as tmp:
-            pred_path = os.path.join(tmp, "test_predictions.csv")
-            pd.DataFrame({
-                **{c: X_test[c].values for c in FEATURE_COLS},
-                "y_true": y_test_eval.values,
-                "y_pred": y_pred_test,
-                "abs_error": np.abs(y_test_eval.values - y_pred_test),
-            }).to_csv(pred_path, index=False)
-            mlflow.log_artifact(pred_path, artifact_path="predictions")
+            pred_path = Path(tmp) / "test_predictions.csv"
+            predictions = X_test.copy()
+            predictions["y_true"] = y_test.to_numpy()
+            predictions["y_pred"] = y_pred_test
+            predictions["abs_error"] = np.abs(y_test.to_numpy() - y_pred_test)
+            predictions.to_csv(pred_path, index=False)
+            mlflow.log_artifact(str(pred_path), artifact_path="predictions")
 
-        run_id = mlflow.active_run().info.run_id
-        print(f"\nMLflow run_id: {run_id}")
-        print("Запустить UI: mlflow ui --host 127.0.0.1 --port 5000")
+        signature = infer_signature(X_train, y_pred_train)
+        model_info = mlflow.sklearn.log_model(
+            sk_model=model,
+            name="model",
+            input_example=X_train.head(3),
+            signature=signature,
+        )
+        version = mlflow.register_model(model_info.model_uri, REGISTERED_MODEL_NAME)
+        mlflow.set_tag("registered_model_version", str(version.version))
+        print(f"MLflow run_id: {run.info.run_id}")
+        print(f"Зарегистрирована модель {REGISTERED_MODEL_NAME}, версия {version.version}")
+        print("Выберите champion после сравнения всех запусков.")
 
 
 if __name__ == "__main__":

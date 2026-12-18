@@ -1,6 +1,11 @@
+/venv/
+/.venv/
+/data/
+/features/
+/mlruns/
+/mlartifacts/
+/mlflow.db*
+__pycache__/
 *.pyc
 *.log
-data/
-features/
-mlruns/
-mlflow.db
+.env
