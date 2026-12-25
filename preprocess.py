@@ -1,8 +1,9 @@
+import glob
 import os
 import re
-import glob
-import pandas as pd
+import zipfile
 
+import pandas as pd
 
 # Возможные варианты написания заголовка колонки со ссылкой
 ID_COLUMN_CANDIDATES = ["sNO6x href", "sNO6x  href", "href"]
@@ -125,7 +126,7 @@ def main(folder: str, out_dir: str = "features", out_name: str = "all_features.c
             print(f"  → извлечено записей: {len(df)}")
             if not df.empty:
                 all_frames.append(df)
-        except Exception as e:
+        except (OSError, ValueError, ImportError, zipfile.BadZipFile) as e:
             print(f"  ⚠ ошибка: {e}")
 
     if not all_frames:

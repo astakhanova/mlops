@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Мониторинг оценки квартир</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #17243a; --muted: #64748b; --line: #e2e8f0;
+      --surface: #fff; --page: #f3f6fa; --blue: #2563eb;
+      --green: #14866d; --orange: #bc5b22; --red: #c2414b;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--page); color: var(--ink);
+      font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .layout { max-width: 1280px; margin: auto; padding: 32px 28px 48px; }
+    header { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start;
+      margin-bottom: 24px; flex-wrap: wrap; }
+    h1 { font-size: clamp(26px, 4vw, 36px); margin: 0; letter-spacing: -.035em; line-height: 1.15; }
+    h2 { font-size: 19px; margin: 0 0 5px; letter-spacing: -.02em; }
+    p { margin: 6px 0; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .nav { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .btn { display: inline-flex; align-items: center; justify-content: center;
+      padding: 10px 15px; border: 1px solid var(--line); border-radius: 9px;
+      background: #fff; color: var(--ink); font-weight: 600; white-space: nowrap; }
+    .btn.primary { color: #fff; background: var(--blue); border-color: var(--blue); }
+    .filter { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+    .segments { background: #e7edf5; border-radius: 10px; padding: 4px; display: inline-flex; gap: 3px; }
+    .segments a { color: var(--muted); border-radius: 7px; padding: 7px 13px; font-size: 13px; font-weight: 600; }
+    .segments a.active { background: #fff; color: var(--ink); box-shadow: 0 1px 3px #16243d19; }
+    .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-bottom: 20px; }
+    .card, .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+      padding: 20px; box-shadow: 0 2px 6px #14213805; }
+    .label { color: var(--muted); font-size: 13px; font-weight: 600; }
+    .value { font-size: 29px; font-weight: 700; line-height: 1.2; margin-top: 9px;
+      font-variant-numeric: tabular-nums; letter-spacing: -.035em; overflow-wrap: anywhere; }
+    .value.ok { color: var(--green); } .value.error { color: var(--red); }
+    .value.latency { color: var(--blue); }
+    .panel { margin-bottom: 20px; }
+    .bars { margin-top: 18px; display: grid; gap: 14px; max-width: 850px; }
+    .bar-row { display: grid; grid-template-columns: 90px 1fr 95px; align-items: center; gap: 12px; }
+    .track { height: 13px; background: #edf2f7; border-radius: 10px; overflow: hidden; }
+    .fill { height: 100%; background: var(--green); border-radius: 10px; }
+    .fill.client { background: var(--orange); } .fill.server { background: var(--red); }
+    .number { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .table-wrap { overflow-x: auto; margin: 16px -20px -20px; }
+    table { border-collapse: collapse; width: 100%; min-width: 920px; font-size: 13px; }
+    th, td { padding: 12px 14px; text-align: left; border-top: 1px solid var(--line); white-space: nowrap; }
+    th { color: var(--muted); background: #f8fafc; font-weight: 600; }
+    tr:hover td { background: #f8fafc; }
+    .pill { font-weight: 700; padding: 4px 8px; border-radius: 6px; background: #e6f5ee; color: #136851; }
+    .pill.client { background: #fff1df; color: #9c4a12; }
+    .pill.server { background: #fce8e7; color: #9c2935; }
+    .empty { color: var(--muted); text-align: center; padding: 28px 12px; }
+    footer { color: var(--muted); font-size: 12px; }
+    @media (max-width: 780px) {
+      .layout { padding: 24px 14px; }
+      .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .card { padding: 15px; } .value { font-size: 23px; }
+      .bar-row { grid-template-columns: 72px 1fr 75px; gap: 8px; }
+    }
+    @media (max-width: 390px) { .cards { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  {% macro money(value) -%}
+    {{ "{:,.0f}".format(value).replace(",", " ") ~ " ₽" if value is not none else "—" }}
+  {%- endmacro %}
+  {% macro latency(value) -%}
+    {{ "%.1f"|format(value) ~ " мс" if value is not none else "—" }}
+  {%- endmacro %}
+  {% macro numeric(value) -%}
+    {{ "%g"|format(value) if value is not none else "—" }}
+  {%- endmacro %}
+  <main class="layout">
+    <header>
+      <div>
+        <h1>Мониторинг оценки квартир</h1>
+        <p class="muted">Журнал POST /api/numbers · SQLite · время в UTC</p>
+      </div>
+      <nav class="nav" aria-label="Навигация">
+        <a class="btn" href="{{ url_for('index') }}">К калькулятору</a>
+        <a class="btn primary" href="{{ url_for('dashboard', period=period) }}">Обновить</a>
+      </nav>
+    </header>
+
+    <div class="filter">
+      <div class="segments" aria-label="Период">
+        <a class="{{ 'active' if period == 'all' else '' }}" href="{{ url_for('dashboard', period='all') }}">Всё время</a>
+        <a class="{{ 'active' if period == '24h' else '' }}" href="{{ url_for('dashboard', period='24h') }}">Последние 24 часа</a>
+      </div>
+      <span class="muted">Учитываются только запросы к API прогнозирования.</span>
+    </div>
+
+    <section class="cards" aria-label="Сводные показатели">
+      <article class="card">
+        <div class="label">Всего запросов</div>
+        <div class="value" id="total-count">{{ stats.total }}</div>
+        <p class="muted">{{ stats.success }} успешных</p>
+      </article>
+      <article class="card">
+        <div class="label">Успешные ответы</div>
+        <div class="value ok" id="success-rate">{{ "%.1f"|format(stats.success_rate) ~ "%" if stats.success_rate is not none else "—" }}</div>
+        <p class="muted">HTTP 2xx, не точность модели</p>
+      </article>
+      <article class="card">
+        <div class="label">Ошибки</div>
+        <div class="value error" id="error-count">{{ stats.errors }}</div>
+        <p class="muted">Ответы вне HTTP 2xx</p>
+      </article>
+      <article class="card">
+        <div class="label">Средняя цена прогноза</div>
+        <div class="value">{{ money(stats.avg_price) }}</div>
+        <p class="muted">Только успешные прогнозы</p>
+      </article>
+      <article class="card">
+        <div class="label">Среднее время ответа</div>
+        <div class="value latency">{{ latency(stats.avg_ms) }}</div>
+        <p class="muted">Обработка внутри Flask</p>
+      </article>
+      <article class="card">
+        <div class="label">Время ответа p95</div>
+        <div class="value latency" id="p95-ms">{{ latency(stats.p95_ms) }}</div>
+        <p class="muted">95% запросов не медленнее*</p>
+      </article>
+    </section>
+
+    <section class="panel">
+      <h2>Распределение HTTP-статусов</h2>
+      <p class="muted">Число и доля ответов каждого типа за выбранный период.</p>
+      <div class="bars">
+        {% for item in stats.codes %}
+          {% set category = 'server' if item.code >= 500 else ('client' if item.code >= 400 else '') %}
+          <div class="bar-row">
+            <span class="pill {{ category }}">HTTP {{ item.code }}</span>
+            <div class="track"><div class="fill {{ category }}" style="width: {{ item.percent }}%"></div></div>
+            <span class="number">{{ item.count }} · {{ "%.1f"|format(item.percent) }}%</span>
+          </div>
+        {% else %}
+          <p class="empty">Пока нет запросов.</p>
+        {% endfor %}
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Последние запросы</h2>
+      <p class="muted">До 100 записей; выбранный модельный режим, входные параметры, ответ и задержка.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ID</th><th>Время (UTC)</th><th>Режим модели</th><th>Площадь, м²</th>
+              <th>Комнаты</th><th>Этаж / всего</th><th class="number">Прогноз</th>
+              <th>HTTP</th><th class="number">Время</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in stats.recent %}
+              {% set category = 'server' if row.status_code >= 500 else ('client' if row.status_code >= 400 else '') %}
+              <tr>
+                <td>{{ row.id }}</td><td>{{ row.created_at_utc }}</td>
+                <td>{{ row.model_name }}</td><td>{{ numeric(row.area) }}</td>
+                <td>{{ numeric(row.rooms) }}</td><td>{{ numeric(row.floor) }} / {{ numeric(row.total_floors) }}</td>
+                <td class="number">{{ money(row.predicted_price) }}</td>
+                <td><span class="pill {{ category }}">{{ row.status_code }}</span></td>
+                <td class="number">{{ latency(row.duration_ms) }}</td>
+              </tr>
+            {% else %}
+              <tr><td class="empty" colspan="9">Отправьте первый запрос через калькулятор.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <footer>* p95 рассчитан по ближайшему рангу. При малом числе запросов показатель нестабилен.
+      Время не включает запись в SQLite и сетевую задержку клиента. Токены и произвольный текст не сохраняются.</footer>
+  </main>
+</body>
+</html>
