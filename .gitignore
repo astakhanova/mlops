@@ -9,3 +9,15 @@ __pycache__/
 *.pyc
 *.log
 .env
+/service/monitoring.db*
+/service/flask.log
+/test-results.xml
+/.pytest_cache/
+/.ruff_cache/
+/mlflow.db*
+/mlartifacts/
+/mlruns/
+/venv/
+/.venv/
+/features/
+/.env

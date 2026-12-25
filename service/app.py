@@ -1,6 +1,7 @@
 import argparse
 import os
 from logging.config import dictConfig
+from pathlib import Path
 
 import dotenv
 import joblib
@@ -10,8 +11,10 @@ from flask_httpauth import HTTPTokenAuth
 
 try:
     from . import predict as prediction_models
+    from .monitoring import register_monitoring
 except ImportError:
     import predict as prediction_models
+    from monitoring import register_monitoring
 
 dictConfig({
     "version": 1,
@@ -28,7 +31,8 @@ dictConfig({
         },
         "file": {
             "class": "logging.FileHandler",
-            "filename": "service/flask.log",
+            "filename": str(Path(__file__).with_name("flask.log")),
+            "delay": True,
             "formatter": "default",
         },
     },
@@ -37,9 +41,10 @@ dictConfig({
 
 app = Flask(__name__)
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 config = {
-    **dotenv.dotenv_values(".env.example"),
-    **{k: v for k, v in dotenv.dotenv_values(".env").items() if v is not None},
+    **dotenv.dotenv_values(PROJECT_ROOT / ".env.example"),
+    **{k: v for k, v in dotenv.dotenv_values(PROJECT_ROOT / ".env").items() if v is not None},
 }
 
 # Настройки, заданные в терминале, имеют приоритет над .env.
@@ -52,7 +57,7 @@ cors = CORS(app, resources={
     r"/api/*": {"origins": config.get("ORIGIN", "http://localhost:5500")}
 })
 auth = HTTPTokenAuth(scheme="Bearer")
-tokens = {config["APP_TOKEN"]: "user1"}
+tokens = {os.getenv("APP_TOKEN", config.get("APP_TOKEN", "change_me")): "user1"}
 
 
 @auth.verify_token
@@ -60,7 +65,7 @@ def verify_token(token):
     return tokens.get(token)
 
 
-MODEL_NAME = config.get("MODEL_NAME", "baseline_const")
+MODEL_NAME = os.getenv("MODEL_NAME", config.get("MODEL_NAME", "baseline_const"))
 
 
 def load_predictor(name):
@@ -71,6 +76,8 @@ def load_predictor(name):
 
 
 app.config["predict"] = load_predictor(MODEL_NAME)
+app.config["ACTIVE_MODEL"] = MODEL_NAME
+register_monitoring(app)
 
 
 @app.route("/")
@@ -111,5 +118,6 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     app.config["predict"] = load_predictor(args.model)
+    app.config["ACTIVE_MODEL"] = args.model
     app.logger.info("Use model: %s", args.model)
     app.run(host="127.0.0.1", port=5500, debug=False)

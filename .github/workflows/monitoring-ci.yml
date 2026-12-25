@@ -1,0 +1,59 @@
+name: Monitoring CI
+
+on:
+  push:
+    branches: [main, monitoring-ci]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Ruff and pytest
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+      - name: Lint (Ruff)
+        run: python -m ruff check .
+      - name: Test (pytest)
+        run: python -m pytest -v --junitxml=test-results.xml
+        env:
+          APP_TOKEN: "test-ci-token"
+          MODEL_NAME: "baseline_const"
+      - name: Publish test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-report
+          path: test-results.xml
+          if-no-files-found: ignore
+
+  package:
+    name: Archive verified source
+    needs: quality
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Create archive from tracked files
+        run: git archive --format=zip --output=mlops-source.zip HEAD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mlops-verified-source
+          path: mlops-source.zip
